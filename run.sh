@@ -183,7 +183,7 @@ backdrop(){
 	drawMain
 }
 
-#ask TITLE PROMPT DEFAULT -> _INPUT. Returns 1 when cancelled.
+#ask TITLE PROMPT DEFAULT [COLOR] [secret] -> _INPUT. Returns 1 when cancelled.
 ask(){
 	local title=$1 prompt=$2 color=$4 show
 	_INPUT=$3
@@ -191,6 +191,7 @@ ask(){
 		modal 64 7 "${title}" "enter accept · esc cancel" "${color}"
 		modalLine 2 "${prompt}" "${_DIM}"
 		show=${_INPUT}
+		[ "$5" = secret ] && show=${show//?/•}
 		[ ${#show} -gt $((_MW - 8)) ] && show="…${show: -$((_MW - 9))}"
 		modalLine 4 "› ${show}█" "${_BOLD}"
 		flush
@@ -398,7 +399,7 @@ api(){
 	args=(-sS -K - -X "${method}" --connect-timeout 10 --max-time 60 -o "${_WORK}/body" -w '%{http_code}')
 	[ -n "$3" ] && args+=(-H "Content-Type: application/json" --data-binary "@$3")
 	[ -n "$4" ] && args+=(-H "X-Filter: $4")
-	_ERR=""
+	_ERR=""; _HTTP=""
 	: > "${_WORK}/body"
 	curl "${args[@]}" "${_API}${path}" > "${_WORK}/code" 2> "${_WORK}/err" <<< "header = \"Authorization: Bearer ${_TOKEN}\"" &
 	pid=$!
@@ -418,7 +419,7 @@ api(){
 		_ERR=${_ERR:-"curl failed (${rc})"}
 		return 1
 	fi
-	code=$(cat "${_WORK}/code")
+	code=$(cat "${_WORK}/code"); _HTTP=${code}
 	case "${code}" in
 		2??) return 0;;
 	esac
@@ -448,7 +449,7 @@ checkApps(){
 
 checkEnvFile(){
 	[ -e "${_ENV_FILE}" ] && return
-	echo "The .env file is missing. Copy .env.example to .env and fill it in."
+	echo "The .env file is missing. Run ./run.sh without arguments to create it, or copy .env.example."
 	[ -e "${_SCRIPTDIR}/.variables" ] && echo "The .variables file is no longer read. Move its values to .env (see README.md)."
 	exit 1
 }
@@ -474,11 +475,17 @@ envValue(){
 	done < "${_ENV_FILE}"
 }
 
+#envPrefix NAME -> _PREFIX, for example my-lab becomes MY_LAB
+envPrefix(){
+	_PREFIX=$(printf '%s' "$1" | LC_ALL=C tr '[:lower:]' '[:upper:]' | LC_ALL=C tr -c 'A-Z0-9' '_')
+}
+
 #Fills _ENVIRONMENTS from the ENVIRONMENTS list
 listEnvironments(){
 	local name
 	local -a names
 	_ENVIRONMENTS=()
+	[ -e "${_ENV_FILE}" ] || return
 	envValue ENVIRONMENTS
 	IFS=, read -r -a names <<< "${_VALUE}"
 	for name in "${names[@]}"; do
@@ -499,7 +506,7 @@ loadEnvironment(){
 		_ERR="Environment $1 is not listed in ENVIRONMENTS in .env"
 		return 1
 	fi
-	prefix=$(printf '%s' "$1" | LC_ALL=C tr '[:lower:]' '[:upper:]' | LC_ALL=C tr -c 'A-Z0-9' '_')
+	envPrefix "$1"; prefix=${_PREFIX}
 	envValue "${prefix}_TOKEN"
 	if [ -z "${_VALUE}" ]; then
 		_ERR="${prefix}_TOKEN is not set in .env"
@@ -509,8 +516,6 @@ loadEnvironment(){
 	_ENVIRONMENT=$1
 	envValue "${prefix}_USERNAME"; _USERNAME=${_VALUE}
 	envValue "${prefix}_SSH_KEY"; _KEYNAME=${_VALUE}
-	envValue "${prefix}_DOMAIN"; _DOMAIN=${_VALUE}
-	_DOMAINID=""
 	envValue "${prefix}_DNS_TTL"; _TTL=${_VALUE}
 	envValue "${prefix}_DEFAULT_REGION"; _DEFAULT_REGION=${_VALUE}
 	envValue "${prefix}_DEFAULT_TYPE"; _DEFAULT_TYPE=${_VALUE}
@@ -535,23 +540,16 @@ isProtected(){
 	return 1
 }
 
-#True once findDomain has found the ID of the configured domain
-hasDomain(){
-	[ -n "${_DOMAINID}" ]
-}
-
-#Looks up the ID of _DOMAIN once per environment.
-#Sets _ERR and returns 1 when a domain is configured but cannot be used.
+#findDomain NAME sets _DOMAIN and _DOMAINID. Sets _ERR and returns 1 on failure.
 findDomain(){
-	_ERR=""
-	[ -z "${_DOMAIN}" ] || [ -n "${_DOMAINID}" ] && return 0
 	if ! api GET "/domains?page_size=500"; then
 		_ERR="Domain lookup failed: ${_ERR}"
 		return 1
 	fi
-	_DOMAINID=$(jq -r --arg d "${_DOMAIN}" '[.data[] | select((.domain | ascii_downcase) == ($d | ascii_downcase)) | .id][0] // empty' "${_WORK}/body")
+	_DOMAIN=$1
+	_DOMAINID=$(jq -r --arg d "$1" '[.data[] | select(.type == "master" and (.domain | ascii_downcase) == ($d | ascii_downcase)) | .id][0] // empty' "${_WORK}/body")
 	[ -n "${_DOMAINID}" ] && return 0
-	_ERR="Domain ${_DOMAIN} was not found in this Linode account"
+	_ERR="Domain $1 was not found in this Linode account"
 	return 1
 }
 
@@ -586,21 +584,38 @@ createDNS(){
 	fi
 }
 
-#deleteDNS LABEL IP. Only removes records that still point at this instance.
-deleteDNS(){
-	local id
-	hasDomain || return
-	if ! api GET "/domains/${_DOMAINID}/records?page_size=500"; then
-		report err "DNS lookup for $1 failed: ${_ERR}"
+#Collects the A records of every domain in the account in ${_WORK}/records
+loadDNS(){
+	local id name level=err
+	: > "${_WORK}/records"
+	if ! api GET "/domains?page_size=500"; then
+		#A token without access to domains is fine for people who do not use DNS
+		case "${_HTTP}" in 401|403) level=info;; esac
+		report ${level} "DNS records not checked: ${_ERR}"
 		return
 	fi
-	for id in $(jq -r --arg name "$1" --arg ip "$2" '.data[] | select(.type == "A" and .name == $name and .target == $ip) | .id' "${_WORK}/body"); do
-		if api DELETE "/domains/${_DOMAINID}/records/${id}"; then
-			report ok "DNS record $1.${_DOMAIN} deleted"
+	jq -r '.data[] | select(.type == "master") | "\(.id) \(.domain)"' "${_WORK}/body" > "${_WORK}/domains"
+	while read -r id name <&3; do
+		if api GET "/domains/${id}/records?page_size=500"; then
+			jq -r --arg id "${id}" --arg domain "${name}" '.data[] | select(.type == "A") | [$id, $domain, .id, .name, .target] | map(tostring) | join("\u001f")' "${_WORK}/body" >> "${_WORK}/records"
 		else
-			report err "DNS record $1.${_DOMAIN} not deleted: ${_ERR}"
+			report err "DNS records in ${name} not checked: ${_ERR}"
 		fi
-	done
+	done 3< "${_WORK}/domains"
+}
+
+#deleteDNS LABEL IP. Needs loadDNS. Only removes records that have the name of
+#this instance and still point at its address.
+deleteDNS(){
+	local domainid domain id name target
+	while IFS=${_US} read -r domainid domain id name target <&3; do
+		[ "${name}" = "$1" ] && [ "${target}" = "$2" ] || continue
+		if api DELETE "/domains/${domainid}/records/${id}"; then
+			report ok "DNS record $1.${domain} deleted"
+		else
+			report err "DNS record $1.${domain} not deleted: ${_ERR}"
+		fi
+	done 3< "${_WORK}/records"
 }
 
 #createInstances creates _LABEL-1.._LABEL-_REPLICAS. The last address ends up in _IP.
@@ -619,6 +634,7 @@ createInstances(){
 			> "${_WORK}/request"
 		if api POST "/linode/instances" "${_WORK}/request"; then
 			_IP=$(jq -r '.ipv4[0]' "${_WORK}/body")
+			_ID=$(jq -r '.id' "${_WORK}/body")
 			report ok "Linode ${label} created (${_IP})"
 			[ "${_UPDATE_DNS}" -eq 1 ] && createDNS "${label}" "${_IP}"
 		else
@@ -790,14 +806,13 @@ drawMain(){
 ## Operations
 ################################################################################
 
+#selectEnvironment [NAME] asks for one when no name is given
 selectEnvironment(){
 	listEnvironments
 	_PI=("${_ENVIRONMENTS[@]}"); _PT=("${_ENVIRONMENTS[@]}")
-	if [ ${#_PI[@]} -eq 0 ]; then
-		say err "ENVIRONMENTS is not set in .env"
-		return 1
-	fi
-	if [ ${#_PI[@]} -eq 1 ]; then
+	if [ -n "$1" ]; then
+		_PICK=$1
+	elif [ ${#_PI[@]} -eq 1 ]; then
 		_PICK=${_PI[0]}
 	else
 		pick "Select environment" "${_ENVIRONMENT}" || return 1
@@ -811,6 +826,170 @@ selectEnvironment(){
 	drawMain
 	loadInstances
 	return 0
+}
+
+#Offers private keys found in keys/ and ~/.ssh, or a path to type -> _INPUT
+selectKey(){
+	local file
+	_PI=(); _PT=()
+	for file in keys/* "${HOME}"/.ssh/*; do
+		[ -f "${file}" ] && head -1 "${file}" 2> /dev/null | LC_ALL=C grep -q 'PRIVATE KEY' || continue
+		_PI+=("${file}"); _PT+=("${file/#${HOME}/${_TILDE}}")
+	done
+	_PI+=("type"); _PT+=("Type a path…")
+	pick "Private SSH key" "$1" || return 1
+	_INPUT=${_PICK}
+	[ "${_PICK}" = type ] || return 0
+	while true; do
+		ask "Private SSH key" "Path, relative paths start in the script directory:" "$1" || return 1
+		_INPUT=${_INPUT/#\~\//${HOME}/}
+		[ -z "${_INPUT}" ] || [ -f "${_INPUT}" ] && return 0
+		drawMain
+		confirm "File not found" "${_INPUT} does not exist. Use it anyway?" "${_WARN}" && return 0
+	done
+}
+
+#envLine KEY VALUE prints a line for .env, quoted when needed
+envLine(){
+	case "$2" in
+		*[[:space:]#\']*) printf '%s="%s"\n' "$1" "$2";;
+		*) printf '%s=%s\n' "$1" "$2";;
+	esac
+}
+
+#saveEnvironment NAME TOKEN USERNAME KEY TTL REGION TYPE IMAGE adds a block to
+#.env. The file is created when missing, existing content is kept.
+saveEnvironment(){
+	local list new="${_WORK}/env"
+	listEnvironments
+	list=$(printf '%s,' "${_ENVIRONMENTS[@]}" "$1")
+	list=${list#,}; list=${list%,}
+	envPrefix "$1"
+	{
+		if [ -e "${_ENV_FILE}" ]; then
+			grep -vE '^[[:space:]]*(export[[:space:]]+)?ENVIRONMENTS[[:space:]]*=' "${_ENV_FILE}"
+		else
+			echo "# Created by run.sh. See .env.example for all settings. Never commit this file."
+		fi
+		printf '\n# --- %s ---\n' "$1"
+		envLine "${_PREFIX}_TOKEN" "$2"
+		envLine "${_PREFIX}_USERNAME" "$3"
+		envLine "${_PREFIX}_SSH_KEY" "$4"
+		envLine "${_PREFIX}_DNS_TTL" "$5"
+		envLine "${_PREFIX}_DEFAULT_REGION" "$6"
+		envLine "${_PREFIX}_DEFAULT_TYPE" "$7"
+		envLine "${_PREFIX}_DEFAULT_IMAGE" "$8"
+	} > "${_WORK}/rest"
+	{ envLine ENVIRONMENTS "${list}"; cat "${_WORK}/rest"; } > "${new}"
+	#The file holds tokens, so only its owner may read it
+	(umask 077; cat "${new}" > "${_ENV_FILE}") && chmod 600 "${_ENV_FILE}"
+}
+
+#Form that adds an environment to .env. Returns 1 when cancelled.
+setupEnvironment(){
+	local cur=0 i n note="" bad="" name="" token="" user="" key="" ttl="" body show title="Add environment"
+	local oldtoken=${_TOKEN}
+	local -a names values
+	[ -e "${_ENV_FILE}" ] || title="Welcome! Let's create your .env file"
+	_REGION=""; _TYPE=""; _IMAGE=""
+	names=("Name" "API token" "Username" "SSH key" "DNS TTL" "Region" "Type" "Image")
+	n=${#names[@]}
+	while true; do
+		show=""
+		[ -n "${token}" ] && show="set, ends in ${token: -4}"
+		values=("${name}" "${show}" "${user}" "${key/#${HOME}/${_TILDE}}" "${ttl}" "${_REGION}" "${_TYPE}" "${_IMAGE}")
+		modal 76 $((n + 8)) "${title}" "↑↓ move · enter edit · backspace clear · esc cancel"
+		for ((i = 0; i < n; i++)); do
+			pad "${names[i]}" 14
+			body="${_P}${values[i]}"
+			if [ -z "${values[i]}" ]; then
+				if [ ${i} -lt 2 ]; then body+="required"; else body+="optional"; fi
+			fi
+			if [ ${i} -eq ${cur} ]; then modalLine $((i + 2)) "› ${body}" "${_BAR}"
+			elif [ -z "${values[i]}" ]; then modalLine $((i + 2)) "  ${body}" "${_DIM}"
+			else modalLine $((i + 2)) "  ${body}"; fi
+		done
+		if [ ${cur} -eq ${n} ]; then modalLine $((n + 3)) "› Save" "${_BAR}${_BOLD}"; else modalLine $((n + 3)) "  Save" "${_ACC}${_BOLD}"; fi
+		if [ -n "${note}" ]; then modalLine $((n + 5)) "${note}" "${_BAD}"
+		else
+			case "${names[cur]}" in
+				Name) body="A name for this Linode account, such as Personal or Work";;
+				"API token") body="Create one at cloud.linode.com/profile/tokens";;
+				Username) body="Your cloud.linode.com login. Its SSH keys go on new instances";;
+				"SSH key") body="Private key used to connect to instances";;
+				"DNS TTL") body="Seconds. Leave empty for the Linode default";;
+				Region|Type|Image) body="Preselected when you create instances";;
+				*) body="Saved in .env in the script directory";;
+			esac
+			modalLine $((n + 5)) "${body}" "${_DIM}"
+		fi
+		flush
+		readKey
+		[ "${_KEY}" != TICK ] && note=""
+		case "${_KEY}" in
+			TICK) backdrop;;
+			UP) [ ${cur} -gt 0 ] && cur=$((cur - 1));;
+			DOWN|TAB) [ ${cur} -lt ${n} ] && cur=$((cur + 1));;
+			ESC) _TOKEN=${oldtoken}; say info "Cancelled"; return 1;;
+			BS)
+				case "${names[cur]}" in
+					Name) name="";; "API token") token="";; Username) user="";; "SSH key") key="";;
+					"DNS TTL") ttl="";; Region) _REGION="";; Type) _TYPE="";; Image) _IMAGE="";;
+				esac;;
+			ENTER|' ')
+				_MSG=""; _MSGTEXT=""; _TOKEN=${token}
+				case "${names[cur]:-Save}" in
+					Name) ask "Name" "Name of this environment:" "${name}" && name=${_INPUT};;
+					"API token")
+						if ask "API token" "Paste your Linode Personal Access Token:" "" "" secret && [ -n "${_INPUT}" ]; then
+							token=${_INPUT//[[:space:]]/}; _TOKEN=${token}; bad=""
+							if [[ "${token}" == *[\"\\]* ]]; then
+								token=""; note="A token cannot contain quotes or backslashes"
+							elif ! api GET "/linode/instances?page_size=25"; then
+								bad=${_ERR}; note="Token check failed: ${_ERR}"
+							elif [ -z "${user}" ] && api GET "/profile"; then
+								#Needs access to the account, so it stays empty for limited tokens
+								user=$(jq -r '.username // empty' "${_WORK}/body")
+							fi
+						fi;;
+					Username) ask "Username" "Your cloud.linode.com login:" "${user}" && user=${_INPUT};;
+					"SSH key") selectKey "${key}" && key=${_INPUT};;
+					"DNS TTL") ask "DNS TTL" "Seconds, for example 300:" "${ttl}" && ttl=${_INPUT};;
+					Region|Type|Image)
+						if [ -z "${token}" ]; then note="Enter the API token first"
+						elif [ "${names[cur]}" = Region ]; then selectRegion
+						elif [ "${names[cur]}" = Image ]; then selectImage
+						elif api GET "/linode/types?page_size=500"; then
+							cp "${_WORK}/body" "${_WORK}/types"
+							selectType
+						else note=${_ERR}; fi;;
+					Save)
+						if ! [[ "${name}" =~ ^[A-Za-z0-9][A-Za-z0-9\ _.-]*$ ]]; then note="Enter a name using letters, numbers, spaces, - _ ."
+						elif environmentExists "${name}"; then note="${_ERR}"
+						elif [ -z "${token}" ]; then note="Enter the API token"
+						elif [ -n "${ttl}" ] && ! [[ "${ttl}" =~ ^[0-9]+$ ]]; then note="DNS TTL must be a number"
+						elif [[ "${user}${key}" == *\"* ]]; then note="Username and SSH key cannot contain quotes"
+						elif [ -n "${bad}" ] && ! confirm "Save anyway?" "The token check failed:"$'\n'"${bad}" "${_WARN}"; then :
+						elif saveEnvironment "${name}" "${token}" "${user}" "${key}" "${ttl}" "${_REGION}" "${_TYPE}" "${_IMAGE}"; then
+							_NEWENV=${name}
+							return 0
+						else note="Could not write ${_ENV_FILE}"; fi;;
+				esac
+				drawMain;;
+		esac
+	done
+}
+
+#Names that only differ in case or punctuation would share their settings
+environmentExists(){
+	local name want
+	envPrefix "$1"; want=${_PREFIX}
+	listEnvironments
+	for name in "${_ENVIRONMENTS[@]}"; do
+		envPrefix "${name}"
+		[ "${_PREFIX}" = "${want}" ] && { _ERR="Environment ${name} already exists"; return 0; }
+	done
+	return 1
 }
 
 #runBatch start|stop|terminate sel|all
@@ -865,7 +1044,7 @@ runBatch(){
 	drawMain
 	logStart "${verb} instances" ${count}
 	if [ "${action}" = terminate ]; then
-		findDomain || report err "DNS records kept: ${_ERR}"
+		loadDNS
 	fi
 	for i in "${targets[@]}"; do
 		id=${_I_ID[i]}
@@ -914,38 +1093,160 @@ viewInstance(){
 	pager "$(jq -r .label "${_WORK}/body")" "${_WORK}/view"
 }
 
-#connectInstance IP leaves the TUI, opens SSH and comes back afterwards
+#sshTo IP [OPTIONS/COMMAND...] with the settings shared by the check and the session
+sshTo(){
+	local ip=$1
+	shift
+	ssh -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no -o ConnectTimeout=4 -o LogLevel=ERROR -i "${_KEYNAME}" "$@" "root@${ip}"
+}
+
+#waitStep N STATE TEXT draws one step of the wait screen
+waitStep(){
+	local icon style=""
+	case $2 in
+		done) icon="✓"; style=${_OK};;
+		busy) icon=${_SPINNER:$((_FRAME % 10)):1}; style=${_ACC};;
+		*) icon="○"; style=${_DIM};;
+	esac
+	modalLine "$1" "${icon}  $3" "${style}"
+}
+
+#waitForSSH LABEL IP ID shows progress until the instance accepts SSH.
+#Returns 1 when the user cancels. Checks run in the background so that the
+#screen stays responsive.
+waitForSSH(){
+	local label=$1 ip=$2 id=$3 dir="${_WORK}/wait" status="" known=0 ready=0 stop=0
+	local poll="" probe="" nextpoll=0 nextprobe=0 began=${SECONDS} now rc last="" boot text framed=0
+	_SPINNER='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'; _FRAME=0
+	mkdir -p "${dir}"
+	drawMain
+	trap 'stop=1' INT
+	#Wake up ten times a second for the animation
+	stty min 0 time 1
+	while [ ${stop} -eq 0 ]; do
+		now=$((SECONDS - began))
+
+		#Instance status, until it is running
+		if [ -n "${poll}" ]; then
+			if ! kill -0 "${poll}" 2> /dev/null; then
+				wait "${poll}" 2> /dev/null && status=$(cat "${dir}/status")
+				poll=""; known=1; nextpoll=$((now + 4))
+			fi
+		elif [ "${status}" != running ] && [ ${now} -ge ${nextpoll} ]; then
+			(
+				_UI=0; _WORK=${dir}
+				api GET "/linode/instances/${id}" && jq -r .status "${dir}/body" > "${dir}/status"
+			) < /dev/null > /dev/null 2>&1 &
+			poll=$!
+		fi
+
+		#SSH, as soon as the instance runs or when its status cannot be read
+		if [ -n "${probe}" ]; then
+			if ! kill -0 "${probe}" 2> /dev/null; then
+				wait "${probe}" 2> /dev/null; rc=$?
+				probe=""; nextprobe=$((now + 2))
+				last=$(tail -1 "${dir}/ssh" | tr -d '\r')
+				#A refused login still means that the server is up. The session
+				#can then ask for a passphrase or password.
+				case "${rc}:${last}" in
+					0:*|*"Permission denied"*|*"Too many authentication failures"*) ready=1;;
+				esac
+			fi
+		elif [ ${known} -eq 1 ] && [ ${now} -ge ${nextprobe} ]; then
+			case "${status}" in
+				running|"")
+					sshTo "${ip}" -n -o BatchMode=yes -o RemoteCommand=true < /dev/null > /dev/null 2> "${dir}/ssh" &
+					probe=$!;;
+			esac
+		fi
+
+		#Only draw the frame when needed, redrawing it all the time would flicker
+		if [ ${framed} -eq 0 ]; then
+			modal 66 13 "Connecting to ${label}" "esc cancel"
+			modalLine 1 "root@${ip}" "${_DIM}"
+			put $((_MR + _MH - 2)) $((_MC + 3)) "${_BAR}${_BOLD}  Cancel  ${_R}"
+			framed=1
+		fi
+		boot=busy; text="Instance is starting (${status:-checking})"
+		case "${status}" in
+			running) boot=done; text="Instance is running";;
+			offline|stopped) text="Instance is ${status}";;
+			"") [ ${known} -eq 1 ] && text="Instance status is not available";;
+		esac
+		waitStep 3 ${boot} "${text}"
+		if [ ${ready} -eq 1 ]; then waitStep 4 done "SSH is ready"
+		elif [ "${status}" = running ] || [ ${known} -eq 1 -a -z "${status}" ]; then waitStep 4 busy "Waiting for SSH to answer"
+		else waitStep 4 todo "Waiting for SSH to answer"; fi
+		printf -v text 'Elapsed %d:%02d' $((now / 60)) $((now % 60))
+		modalLine 6 "${text}" "${_DIM}"
+		if [ "${status}" = offline ]; then
+			modalLine 8 "It is not running. Press esc, then s to start it." "${_WARN}"
+		elif [ ${now} -ge 120 ]; then
+			modalLine 8 "This takes longer than usual. Does the firewall allow port 22?" "${_WARN}"
+			modalLine 9 "${last}" "${_DIM}"
+		else
+			modalLine 8 "A new instance usually needs about a minute." "${_DIM}"
+		fi
+		flush
+		if [ ${ready} -eq 1 ]; then sleep 0.4; break; fi
+
+		_FRAME=$((_FRAME + 1))
+		readKey
+		case "${_KEY}" in
+			TICK) [ $((_FRAME % 10)) -eq 0 ] && backdrop && framed=0;;
+			ESC|ENTER|q) stop=1;;
+		esac
+	done
+	for rc in ${poll} ${probe}; do
+		kill "${rc}" 2> /dev/null
+		wait "${rc}" 2> /dev/null
+	done
+	stty min 0 time 10
+	trap 'exit 130' INT
+	[ ${ready} -eq 1 ]
+}
+
+#connectInstance LABEL IP ID waits for SSH, opens a session in the normal
+#terminal screen and returns to the TUI afterwards
 connectInstance(){
-	local ip=$1 rc stop=0
+	local label=$1 ip=$2 rc text
 	if ! checkSSH; then
 		say err "SSH key not found (${_KEYNAME:-not set})"
 		return
 	fi
+	if ! waitForSSH "$@"; then
+		say info "Stopped waiting for ${label}. Press o to try again."
+		loadInstances
+		return
+	fi
 	uiSuspend
-	trap 'stop=1' INT
-	printf '\nConnecting to instance using the following command:\n\tssh -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no -i %s root@%s\n' "${_KEYNAME}" "${ip}"
-	printf 'Note: This could take 60 seconds or more. Press Ctrl-C to give up.\n'
-	while [ ${stop} -eq 0 ]; do
-		ssh -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no -o ConnectTimeout=2 -o LogLevel=ERROR -i "${_KEYNAME}" "root@${ip}"
-		rc=$?
-		#255 is a connection problem, anything else is the exit code of the session
-		[ ${rc} -ne 255 ] && break
-		[ ${stop} -eq 1 ] && break
-		echo "Please wait..."
-		sleep 1
-	done
+	#Start on an empty screen without wiping what was there
+	printf '\033[%s;1H' "${_ROWS}"
+	printf '%s' "${_SP:0:${_ROWS}}" | tr ' ' '\n'
+	printf '\033[H'
+	pad "  Connected to ${label} (${ip})   Type exit to return" "${_COLS}"
+	printf '%s%s%s\n\n' "${_PILL}" "${_P}" "${_R}"
+	trap ':' INT
+	#Prompts and the session use the terminal itself, only ssh's own errors go here
+	sshTo "${ip}" 2> "${_WORK}/ssh"
+	rc=$?
 	trap 'exit 130' INT
 	uiResume
-	say info "SSH session to ${ip} ended"
+	drawMain
+	loadInstances
+	#255 is a connection problem, anything else is the exit code of the session
+	if [ ${rc} -eq 255 ]; then
+		text=$(tail -1 "${_WORK}/ssh" | tr -d '\r')
+		say err "SSH to ${label}: ${text:-connection lost}"
+	else
+		say ok "SSH session with ${label} ended"
+	fi
 }
 
 connectSelected(){
 	[ -z "${_CURID}" ] && return
 	local i=${_VIS[_CUR]}
-	if [ "${_I_STATUS[i]}" != running ]; then
-		confirm "Connect to ${_I_LABEL[i]}?" "This instance is ${_I_STATUS[i]}, not running." "${_WARN}" || return
-	fi
-	connectInstance "${_I_IP4[i]}"
+	connectInstance "${_I_LABEL[i]}" "${_I_IP4[i]}" "${_I_ID[i]}"
 }
 
 createInventory(){
@@ -1003,6 +1304,26 @@ selectFirewall(){
 	[ "${_FIREWALL}" = none ] && _FIREWALL=""
 }
 
+#Choosing a domain turns DNS records on
+selectDomain(){
+	local i
+	api GET "/domains?page_size=500" || { say err "${_ERR}"; return 1; }
+	loadItems '.data | map(select(.type == "master")) | sort_by(.domain)[] | [.id, .domain]'
+	if [ ${#_PI[@]} -eq 0 ]; then
+		say err "This Linode account has no domains"
+		return 1
+	fi
+	_PI=("none" "${_PI[@]}"); _PT=("No DNS records" "${_PT[@]}")
+	#Start on the first domain, the row was opened to create records
+	pick "Create DNS records in" "${_DOMAINID:-${_PI[1]}}" || return 1
+	_UPDATE_DNS=0; _DOMAINID=""; _DOMAIN=""
+	[ "${_PICK}" = none ] && return
+	_UPDATE_DNS=1; _DOMAINID=${_PICK}
+	for ((i = 1; i < ${#_PI[@]}; i++)); do
+		[ "${_PI[i]}" = "${_PICK}" ] && _DOMAIN=${_PT[i]}
+	done
+}
+
 #Offers the StackScripts in ${_WORK}/scripts and asks for the fields they need
 selectStackScript(){
 	local field label choices data="{}"
@@ -1010,7 +1331,7 @@ selectStackScript(){
 	_PI=("none" "${_PI[@]}"); _PT=("No StackScript" "${_PT[@]}")
 	pick "StackScript" "${_STACKSCRIPTID:-none}" || return 1
 	if [ "${_PICK}" = none ]; then
-		clearStackScript "none"
+		clearStackScript "No StackScript"
 		return
 	fi
 	jq --arg id "${_PICK}" '.data[] | select((.id | tostring) == $id)' "${_WORK}/scripts" > "${_WORK}/script"
@@ -1040,8 +1361,6 @@ validateCreate(){
 	if [ -z "${_REGION}" ]; then _ERR="Choose a region"
 	elif [ -z "${_TYPE}" ]; then _ERR="Choose a type"
 	elif [ -z "${_IMAGE}" ]; then _ERR="Choose an image"
-	elif [ -z "${_FIREWALL_NAME}" ]; then _ERR="Choose a firewall"
-	elif [ -z "${_SCRIPT_NAME}" ]; then _ERR="Choose a StackScript, or No StackScript"
 	elif ! [[ "${_LABEL}" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then _ERR="Enter a name using letters, numbers, - _ ."
 	elif ! [[ "${_REPLICAS}" =~ ^[1-9][0-9]{0,2}$ ]]; then _ERR="Count must be a number from 1 to 999"
 	fi
@@ -1049,30 +1368,27 @@ validateCreate(){
 }
 
 createInstance(){
-	local cur=0 i n note="" cost dns nodns body
+	local cur=0 i n note="" cost dns body
 	local -a names values
 	api GET "/linode/types?page_size=500" || { say err "${_ERR}"; return; }
 	cp "${_WORK}/body" "${_WORK}/types"
 	_REGION=${_DEFAULT_REGION}; _TYPE=${_DEFAULT_TYPE}; _IMAGE=${_DEFAULT_IMAGE}
-	_FIREWALL=""; _FIREWALL_NAME=""; _LABEL=""; _REPLICAS=1; _UPDATE_DNS=0
-	nodns="unavailable (no domain in .env)"
-	findDomain || { nodns="unavailable"; note=${_ERR}; }
+	_FIREWALL=""; _FIREWALL_NAME="No firewall"; _LABEL=""; _REPLICAS=1; _UPDATE_DNS=0
+	_DOMAIN=""; _DOMAINID=""
 	names=("Region" "Type" "Image" "Firewall")
 	#Only this account's StackScripts, there are thousands of public ones
-	clearStackScript "none"
+	clearStackScript "No StackScript"
 	if ! api GET "/linode/stackscripts?page_size=500" "" '{"mine": true}'; then
 		note="StackScripts not loaded: ${_ERR}"
 	elif [ "$(jq '.data | length' "${_WORK}/body")" -gt 0 ]; then
 		cp "${_WORK}/body" "${_WORK}/scripts"
 		names+=("StackScript")
-		clearStackScript ""
 	fi
 	names+=("Name" "Count" "DNS records")
 	n=${#names[@]}
 	while true; do
-		if ! hasDomain; then dns=${nodns}
-		elif [ ${_UPDATE_DNS} -eq 1 ]; then dns="yes, in ${_DOMAIN}"
-		else dns="no"; fi
+		dns="no"
+		[ ${_UPDATE_DNS} -eq 1 ] && dns="yes, in ${_DOMAIN}"
 		values=("${_REGION}" "${_TYPE}" "${_IMAGE}" "${_FIREWALL_NAME}")
 		[ "${names[4]}" = StackScript ] && values+=("${_SCRIPT_NAME}")
 		values+=("${_LABEL}" "${_REPLICAS}" "${dns}")
@@ -1104,7 +1420,7 @@ createInstance(){
 					StackScript) selectStackScript;;
 					Name) ask "Name" "Instances are named NAME-1, NAME-2, …" "${_LABEL}" && _LABEL=${_INPUT};;
 					Count) ask "Count" "How many instances?" "${_REPLICAS}" && _REPLICAS=${_INPUT};;
-					"DNS records") hasDomain && _UPDATE_DNS=$((1 - _UPDATE_DNS));;
+					"DNS records") selectDomain;;
 					Create)
 						if validateCreate; then
 							drawMain
@@ -1130,11 +1446,11 @@ createInstance(){
 	logWait
 	_PASSWORD=""
 	if [ ${_LOG_FAIL} -gt 0 ]; then say err "Create: ${_LOG_FAIL} problem(s)"; else say ok "${_REPLICAS} instance(s) created"; fi
-	local ip=${_IP}
+	local ip=${_IP} id=${_ID}
 	loadInstances
 	drawMain
 	if [ "${_REPLICAS}" -eq 1 ] && [ -n "${ip}" ]; then
-		confirm "Connect now?" "Open an SSH session to ${_LABEL}-1 (${ip})?"$'\n'"It can take a minute to become reachable." && connectInstance "${ip}"
+		confirm "Connect now?" "Open an SSH session to ${_LABEL}-1 (${ip})"$'\n'"as soon as it is ready?" && connectInstance "${_LABEL}-1" "${ip}" "${id}"
 	fi
 }
 
@@ -1166,6 +1482,7 @@ showHelp(){
 	c                Create instances
 	i                Create an Ansible inventory
 	e                Switch environment
+	n                Add an environment to .env
 	r                Refresh
 	a                Show all actions as a menu
 	q                Quit
@@ -1176,8 +1493,8 @@ showHelp(){
 }
 
 actionMenu(){
-	_PI=(c d ENTER o s S x X D i e r)
-	_PT=("Create instances" "Terminate instance(s)" "View instance" "Connect to instance" "Start instance(s)" "Start all instances" "Stop instance(s)" "Stop all instances" "Terminate all instances" "Create Ansible inventory" "Switch environment" "Refresh")
+	_PI=(c d ENTER o s S x X D i e n r)
+	_PT=("Create instances" "Terminate instance(s)" "View instance" "Connect to instance" "Start instance(s)" "Start all instances" "Stop instance(s)" "Stop all instances" "Terminate all instances" "Create Ansible inventory" "Switch environment" "Add environment" "Refresh")
 	pick "Actions" "" || return
 	drawMain
 	handleKey "${_PICK}"
@@ -1213,6 +1530,7 @@ handleKey(){
 		o) connectSelected;;
 		i) createInventory;;
 		e) selectEnvironment;;
+		n) setupEnvironment && selectEnvironment "${_NEWENV}";;
 		r) loadInstances && say ok "Refreshed";;
 		\?) showHelp;;
 		q) exit 0;;
@@ -1255,7 +1573,7 @@ createInstanceBulk(){
 		exit 1
 	fi
 	[ -z "${_PASSWORD}" ] && generatePassword
-	clearStackScript "none"
+	clearStackScript "No StackScript"
 	if [ -n "$8" ]; then
 		if ! api GET "/linode/stackscripts/$8"; then
 			echo "StackScript $8: ${_ERR}. Exiting..."
@@ -1267,12 +1585,14 @@ createInstanceBulk(){
 			exit 1
 		fi
 	fi
-	if ! findDomain; then
-		echo "${_ERR}. Nothing was created. Exiting..."
-		exit 1
-	fi
 	_UPDATE_DNS=0
-	hasDomain && _UPDATE_DNS=1
+	if [ -n "$9" ]; then
+		if ! findDomain "$9"; then
+			echo "${_ERR}. Nothing was created. Exiting..."
+			exit 1
+		fi
+		_UPDATE_DNS=1
+	fi
 	printf '\nThe root password is: %s\n' "${_PASSWORD}"
 	createInstances
 	if [ "${_REPLICAS}" -gt 1 ]; then
@@ -1288,9 +1608,10 @@ createInstanceBulk(){
 }
 
 usage(){
-	echo "Usage:   ./run.sh                                                                            (interactive)"
-	echo "         ./run.sh ENVIRONMENT REGION TYPE IMAGE LABEL REPLICAS [PASSWORD] [STACKSCRIPT_ID]  (bulk create)"
+	echo "Usage:   ./run.sh  (interactive)"
+	echo "Bulk:    ./run.sh ENVIRONMENT REGION TYPE IMAGE LABEL REPLICAS [PASSWORD] [STACKSCRIPT_ID] [DOMAIN]"
 	echo "Example: ./run.sh personal us-ord g6-standard-1 linode/ubuntu22.04 lab 10 PaSs312!"
+	echo "Give \"\" for a random PASSWORD or no STACKSCRIPT_ID when setting a later value."
 }
 
 ##Execute
@@ -1309,7 +1630,6 @@ if [ $# -gt 0 ]; then
 	exit
 fi
 
-checkEnvFile
 if [ ! -t 0 ] || [ ! -t 1 ]; then
 	echo "The interactive mode needs a terminal. Exiting..."
 	exit 1
@@ -1318,10 +1638,19 @@ fi
 setupLocale
 setupStyle
 _F=""; _SEL=""; _FILTER=""; _CURID=""; _CUR=0; _TOP=0; _VIEW=1; _BUSY=0; _MSG=""; _MSGTEXT=""; _LOADED=""
+_TILDE="~" #Kept in a variable, bash versions disagree on ~ in replacements
 _I_ID=(); _VIS=()
 uiStart
 drawMain
-if ! selectEnvironment; then
+#First run: there is nothing to choose from yet
+listEnvironments
+_NEWENV=""
+if [ ${#_ENVIRONMENTS[@]} -eq 0 ] && ! setupEnvironment; then
+	cleanup
+	echo "No environment was set up. Run ./run.sh again, or copy .env.example to .env and fill it in."
+	exit 1
+fi
+if ! selectEnvironment "${_NEWENV}"; then
 	cleanup
 	[ -n "${_MSGTEXT}" ] && echo "${_MSGTEXT}"
 	exit 1
