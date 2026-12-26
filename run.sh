@@ -857,10 +857,16 @@ envLine(){
 	esac
 }
 
+#Puts the prepared file in place. It holds tokens, so only its owner may read it
+writeEnvFile(){
+	[ -s "${_WORK}/env" ] || return 1
+	(umask 077; cat "${_WORK}/env" > "${_ENV_FILE}") && chmod 600 "${_ENV_FILE}"
+}
+
 #saveEnvironment NAME TOKEN USERNAME KEY TTL REGION TYPE IMAGE adds a block to
 #.env. The file is created when missing, existing content is kept.
 saveEnvironment(){
-	local list new="${_WORK}/env"
+	local list
 	listEnvironments
 	list=$(printf '%s,' "${_ENVIRONMENTS[@]}" "$1")
 	list=${list#,}; list=${list%,}
@@ -880,18 +886,84 @@ saveEnvironment(){
 		envLine "${_PREFIX}_DEFAULT_TYPE" "$7"
 		envLine "${_PREFIX}_DEFAULT_IMAGE" "$8"
 	} > "${_WORK}/rest"
-	{ envLine ENVIRONMENTS "${list}"; cat "${_WORK}/rest"; } > "${new}"
-	#The file holds tokens, so only its owner may read it
-	(umask 077; cat "${new}" > "${_ENV_FILE}") && chmod 600 "${_ENV_FILE}"
+	{ envLine ENVIRONMENTS "${list}"; cat "${_WORK}/rest"; } > "${_WORK}/env"
+	writeEnvFile
 }
 
-#Form that adds an environment to .env. Returns 1 when cancelled.
+#updateEnvironment OLDNAME NAME TOKEN USERNAME KEY TTL REGION TYPE IMAGE changes
+#the settings in .env in place. Comments, order and unchanged lines are kept.
+updateEnvironment(){
+	local old=$1 name=$2 line key exp i n last=-1 list="" oldprefix prefix
+	local -a suffixes values before written lines
+	shift 2
+	values=("$@")
+	suffixes=(TOKEN USERNAME SSH_KEY DNS_TTL DEFAULT_REGION DEFAULT_TYPE DEFAULT_IMAGE)
+	envPrefix "${old}"; oldprefix=${_PREFIX}
+	envPrefix "${name}"; prefix=${_PREFIX}
+	for ((i = 0; i < ${#suffixes[@]}; i++)); do
+		envValue "${oldprefix}_${suffixes[i]}"; before[i]=${_VALUE}
+	done
+	listEnvironments
+	for key in "${_ENVIRONMENTS[@]}"; do
+		[ "${key}" = "${old}" ] && key=${name}
+		list+="${list:+,}${key}"
+	done
+	lines=()
+	while IFS= read -r line || [ -n "${line}" ]; do
+		if [[ "${line}" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z0-9_]+)[[:space:]]*= ]]; then
+			exp=${BASH_REMATCH[1]}; key=${BASH_REMATCH[2]}
+			if [ "${key}" = ENVIRONMENTS ] && [ "${old}" != "${name}" ]; then
+				line="${exp}$(envLine ENVIRONMENTS "${list}")"
+			fi
+			for ((i = 0; i < ${#suffixes[@]}; i++)); do
+				#Leftovers of a removed environment would override the renamed one
+				[ "${prefix}" != "${oldprefix}" ] && [ "${key}" = "${prefix}_${suffixes[i]}" ] && line="#${line}"
+				[ "${key}" = "${oldprefix}_${suffixes[i]}" ] || continue
+				last=${#lines[@]}
+				if [ "${values[i]}" != "${before[i]}" ] || [ "${prefix}" != "${oldprefix}" ]; then
+					line="${exp}$(envLine "${prefix}_${suffixes[i]}" "${values[i]}")"
+				fi
+				written[i]=1
+				break
+			done
+		elif [ "${line}" = "# --- ${old} ---" ]; then
+			line="# --- ${name} ---"
+		fi
+		lines+=("${line}")
+	done < "${_ENV_FILE}"
+	[ ${last} -lt 0 ] && last=$((${#lines[@]} - 1))
+	for ((n = 0; n < ${#lines[@]}; n++)); do
+		printf '%s\n' "${lines[n]}"
+		[ ${n} -eq ${last} ] || continue
+		#Settings that were not in the file yet go below the others
+		for ((i = 0; i < ${#suffixes[@]}; i++)); do
+			[ -z "${written[i]}" ] && [ -n "${values[i]}" ] && envLine "${prefix}_${suffixes[i]}" "${values[i]}"
+		done
+	done > "${_WORK}/env"
+	writeEnvFile
+}
+
+#Form that adds an environment to .env, or changes environment NAME when given.
+#Returns 1 when cancelled.
 setupEnvironment(){
 	local cur=0 i n note="" bad="" name="" token="" user="" key="" ttl="" body show title="Add environment"
-	local oldtoken=${_TOKEN}
-	local -a names values
+	local oldtoken=${_TOKEN} edit=$1 prompt
+	local -a names values save
+	save=(saveEnvironment)
 	[ -e "${_ENV_FILE}" ] || title="Welcome! Let's create your .env file"
 	_REGION=""; _TYPE=""; _IMAGE=""
+	if [ -n "${edit}" ]; then
+		title="Edit environment"; name=${edit}
+		save=(updateEnvironment "${edit}")
+		envPrefix "${edit}"
+		envValue "${_PREFIX}_TOKEN"; token=${_VALUE}
+		envValue "${_PREFIX}_USERNAME"; user=${_VALUE}
+		envValue "${_PREFIX}_SSH_KEY"; key=${_VALUE}
+		envValue "${_PREFIX}_DNS_TTL"; ttl=${_VALUE}
+		envValue "${_PREFIX}_DEFAULT_REGION"; _REGION=${_VALUE}
+		envValue "${_PREFIX}_DEFAULT_TYPE"; _TYPE=${_VALUE}
+		envValue "${_PREFIX}_DEFAULT_IMAGE"; _IMAGE=${_VALUE}
+	fi
 	names=("Name" "API token" "Username" "SSH key" "DNS TTL" "Region" "Type" "Image")
 	n=${#names[@]}
 	while true; do
@@ -941,7 +1013,9 @@ setupEnvironment(){
 				case "${names[cur]:-Save}" in
 					Name) ask "Name" "Name of this environment:" "${name}" && name=${_INPUT};;
 					"API token")
-						if ask "API token" "Paste your Linode Personal Access Token:" "" "" secret && [ -n "${_INPUT}" ]; then
+						prompt="Paste your Linode Personal Access Token:"
+						[ -n "${token}" ] && prompt="Paste a new token, or leave empty to keep this one:"
+						if ask "API token" "${prompt}" "" "" secret && [ -n "${_INPUT}" ]; then
 							token=${_INPUT//[[:space:]]/}; _TOKEN=${token}; bad=""
 							if [[ "${token}" == *[\"\\]* ]]; then
 								token=""; note="A token cannot contain quotes or backslashes"
@@ -965,13 +1039,13 @@ setupEnvironment(){
 						else note=${_ERR}; fi;;
 					Save)
 						if ! [[ "${name}" =~ ^[A-Za-z0-9][A-Za-z0-9\ _.-]*$ ]]; then note="Enter a name using letters, numbers, spaces, - _ ."
-						elif environmentExists "${name}"; then note="${_ERR}"
+						elif environmentExists "${name}" "${edit}"; then note="${_ERR}"
 						elif [ -z "${token}" ]; then note="Enter the API token"
 						elif [ -n "${ttl}" ] && ! [[ "${ttl}" =~ ^[0-9]+$ ]]; then note="DNS TTL must be a number"
 						elif [[ "${user}${key}" == *\"* ]]; then note="Username and SSH key cannot contain quotes"
 						elif [ -n "${bad}" ] && ! confirm "Save anyway?" "The token check failed:"$'\n'"${bad}" "${_WARN}"; then :
-						elif saveEnvironment "${name}" "${token}" "${user}" "${key}" "${ttl}" "${_REGION}" "${_TYPE}" "${_IMAGE}"; then
-							_NEWENV=${name}
+						elif "${save[@]}" "${name}" "${token}" "${user}" "${key}" "${ttl}" "${_REGION}" "${_TYPE}" "${_IMAGE}"; then
+							_NEWENV=${name}; _TOKEN=${oldtoken}
 							return 0
 						else note="Could not write ${_ENV_FILE}"; fi;;
 				esac
@@ -980,12 +1054,33 @@ setupEnvironment(){
 	done
 }
 
-#Names that only differ in case or punctuation would share their settings
+#Changes an environment in .env, and reloads it when it is the open one
+editEnvironment(){
+	listEnvironments
+	_PI=("${_ENVIRONMENTS[@]}"); _PT=("${_ENVIRONMENTS[@]}")
+	_PICK=${_PI[0]}
+	if [ ${#_PI[@]} -gt 1 ]; then
+		pick "Edit environment" "${_ENVIRONMENT}" || return
+		drawMain
+	fi
+	if [ "${_PICK}" = "${_ENVIRONMENT}" ]; then
+		setupEnvironment "${_PICK}" || return
+		_ENVIRONMENT="" #Forces a reload
+		selectEnvironment "${_NEWENV}"
+		[[ "${_MSG}" == *✗* ]] || say ok "Saved ${_NEWENV}"
+	else
+		setupEnvironment "${_PICK}" && say ok "Saved ${_NEWENV}"
+	fi
+}
+
+#environmentExists NAME [EXCEPT]. Names that only differ in case or punctuation
+#would share their settings.
 environmentExists(){
 	local name want
 	envPrefix "$1"; want=${_PREFIX}
 	listEnvironments
 	for name in "${_ENVIRONMENTS[@]}"; do
+		[ -n "$2" ] && [ "${name}" = "$2" ] && continue
 		envPrefix "${name}"
 		[ "${_PREFIX}" = "${want}" ] && { _ERR="Environment ${name} already exists"; return 0; }
 	done
@@ -1483,6 +1578,7 @@ showHelp(){
 	i                Create an Ansible inventory
 	e                Switch environment
 	n                Add an environment to .env
+	E                Edit an environment in .env
 	r                Refresh
 	a                Show all actions as a menu
 	q                Quit
@@ -1493,8 +1589,8 @@ showHelp(){
 }
 
 actionMenu(){
-	_PI=(c d ENTER o s S x X D i e n r)
-	_PT=("Create instances" "Terminate instance(s)" "View instance" "Connect to instance" "Start instance(s)" "Start all instances" "Stop instance(s)" "Stop all instances" "Terminate all instances" "Create Ansible inventory" "Switch environment" "Add environment" "Refresh")
+	_PI=(c d ENTER o s S x X D i e n E r)
+	_PT=("Create instances" "Terminate instance(s)" "View instance" "Connect to instance" "Start instance(s)" "Start all instances" "Stop instance(s)" "Stop all instances" "Terminate all instances" "Create Ansible inventory" "Switch environment" "Add environment" "Edit environment" "Refresh")
 	pick "Actions" "" || return
 	drawMain
 	handleKey "${_PICK}"
@@ -1531,6 +1627,7 @@ handleKey(){
 		i) createInventory;;
 		e) selectEnvironment;;
 		n) setupEnvironment && selectEnvironment "${_NEWENV}";;
+		E) editEnvironment;;
 		r) loadInstances && say ok "Refreshed";;
 		\?) showHelp;;
 		q) exit 0;;
@@ -1651,8 +1748,12 @@ if [ ${#_ENVIRONMENTS[@]} -eq 0 ] && ! setupEnvironment; then
 	exit 1
 fi
 if ! selectEnvironment "${_NEWENV}"; then
-	cleanup
-	[ -n "${_MSGTEXT}" ] && echo "${_MSGTEXT}"
-	exit 1
+	#A message means the settings are not usable, so offer to correct them
+	err=${_MSGTEXT}
+	if [ -z "${err}" ] || ! setupEnvironment "${_PICK}" || ! selectEnvironment "${_NEWENV}"; then
+		cleanup
+		[ -n "${err}" ] && echo "${err}"
+		exit 1
+	fi
 fi
 mainLoop

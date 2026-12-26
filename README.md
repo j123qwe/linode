@@ -16,7 +16,7 @@ Press `?` inside the app for all keys, or `a` for a menu of every action.
 | `S` / `X` / `D` | Start / stop / terminate **all** instances in the environment |
 | `o` | Connect using SSH |
 | `i` | Create an Ansible inventory in **tmp** |
-| `e` / `n` | Switch / add environment |
+| `e` / `n` / `E` | Switch / add / edit environment |
 | `r` / `q` | Refresh / quit |
 
 Set `NO_COLOR=1` to turn colors off.
@@ -41,6 +41,8 @@ Set `NO_COLOR=1` to turn colors off.
 ## .env
 
 Settings live in a .env file in the root of the script directory. When there is none, `./run.sh` opens a setup screen that creates it. Press `n` in the app to add more environments later.
+
+Press `E` to change an environment, including its name. Backspace clears a setting. Only the settings you change are rewritten, so your own comments and any other lines in the file stay as they are. A comment at the end of a changed line is removed. Renaming an environment rewrites all of its settings with the new prefix.
 
 To write the file by hand, start from the example:
 
