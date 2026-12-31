@@ -15,7 +15,9 @@ Press `?` inside the app for all keys, or `a` for a menu of every action.
 | `s` / `x` / `d` | Start / stop / terminate the selected instances |
 | `S` / `X` / `D` | Start / stop / terminate **all** instances in the environment |
 | `o` | Connect using SSH |
+| `k` | Start or stop a SOCKS proxy through the highlighted instance |
 | `i` | Create an Ansible inventory in **tmp** |
+| `t` | View, upload and delete StackScripts |
 | `e` / `n` / `E` | Switch / add / edit environment |
 | `r` / `q` | Refresh / quit |
 
@@ -25,13 +27,23 @@ Set `NO_COLOR=1` to turn colors off.
 
 `o`, or the question after creating an instance, opens an SSH session as root. The app waits until the instance is running and SSH answers, which takes about a minute for a new instance. Press `esc` to stop waiting. When you exit the session you are back in the app.
 
+## SOCKS proxy
+
+`k` starts a SOCKS proxy through the highlighted instance, which must be running. You are asked for the local port, 1080 by default. The proxy only accepts connections from your own computer, and its port is shown at the top of the screen.
+
+Point a browser or tool at `localhost:1080` to use it, for example:
+
+    curl --socks5-hostname localhost:1080 https://ifconfig.me
+
+Proxies run in the background while you use the app, one per instance. Press `k` on the same instance to stop its proxy. Quitting the app stops all of them.
+
 # Requirements
 
  - `curl` and `jq`
  - A [Linode](https://www.linode.com/) account
  - A [Linode Personal Access Token](https://www.linode.com/docs/guides/getting-started-with-the-linode-api/)
 	 - Read/write access to Linodes, and to Domains if you use DNS records
-	 - Read access to StackScripts, Images and Firewalls
+	 - Read access to StackScripts, Images and Firewalls. Read/write access to StackScripts to upload or delete them
  - Optional: one or more Linode firewalls. New instances get no firewall unless you choose one
  - An SSH key
 	 - Public key loaded into Linode
@@ -102,6 +114,14 @@ To have the hostname set, a StackScript should start with the following:
     # HOSTNAME=
     # Hostname setup
     hostnamectl hostname $HOSTNAME
+
+### Managing StackScripts
+
+Press `t`, or choose StackScripts in the actions menu, to view, upload and delete the StackScripts in the account of the current environment.
+
+Upload offers the `.sh` files in the script directory, or any other path. New StackScripts are private. If the account already has a StackScript with that name, you can replace its content, which keeps its ID and other settings.
+
+`rke2-stackscript.sh` is a StackScript that sets up a single node RKE2 cluster. It needs an Ubuntu or Debian image and a plan with at least 4 GB of memory, 8 GB is recommended.
 
 ## Bulk Create
 
