@@ -76,6 +76,7 @@ cleanup(){
 		_UI=0
 		uiSuspend
 	fi
+	stopProxies
 	[ -n "${_WORK}" ] && rm -rf "${_WORK}"
 }
 
@@ -725,6 +726,8 @@ drawMain(){
 	#Header
 	left="  LINODE  "
 	right="${#_I_ID[@]} instances · ${_RUNNING:-0} running "
+	#Ports of the running SOCKS proxies
+	[ ${#_PX_PORT[@]} -gt 0 ] && right="SOCKS ${_PX_PORT[*]} · ${right}"
 	pad "  ${_ENVIRONMENT}" $((_COLS - ${#left} - ${#right} - 2))
 	put 1 2 "${_PILL}${left}${_R}${_BOLD}${_P}${_R}${_DIM}${right}${_R}"$'\033[K'
 
@@ -798,7 +801,11 @@ drawMain(){
 	pad "${_MSGTEXT}" $((_COLS - 5))
 	put $((_ROWS - 2)) 2 "${_MSG}${_P}"$'\033[K'
 	hints $((_ROWS - 1)) "↑↓ move" "space select" "enter view" "/ filter" "a actions" "? help" "q quit"
-	hints "${_ROWS}" "c create" "s start" "x stop" "d terminate" "o ssh" "i inventory" "e env" "r refresh"
+	if [ "${_COLS}" -ge 90 ]; then
+		hints "${_ROWS}" "c create" "s start" "x stop" "d terminate" "o ssh" "k proxy" "i inventory" "e env" "r refresh"
+	else
+		hints "${_ROWS}" "c create" "s start" "x stop" "d term" "o ssh" "k proxy" "i inv" "e env" "r refresh"
+	fi
 	flush
 }
 
@@ -1344,6 +1351,102 @@ connectSelected(){
 	connectInstance "${_I_LABEL[i]}" "${_I_IP4[i]}" "${_I_ID[i]}"
 }
 
+## SOCKS proxies are ssh processes in the background. Each one listens on a
+## control socket, ${_WORK}/s<port>, that disappears when the connection ends.
+
+#stopProxy INDEX closes a proxy and forgets it
+stopProxy(){
+	local i
+	local -a ports ids labels
+	ssh -S "${_WORK}/s${_PX_PORT[$1]}" -O exit proxy > /dev/null 2>&1
+	for ((i = 0; i < ${#_PX_PORT[@]}; i++)); do
+		[ ${i} -eq "$1" ] && continue
+		ports+=("${_PX_PORT[i]}"); ids+=("${_PX_ID[i]}"); labels+=("${_PX_LABEL[i]}")
+	done
+	_PX_PORT=("${ports[@]}"); _PX_ID=("${ids[@]}"); _PX_LABEL=("${labels[@]}")
+}
+
+stopProxies(){
+	while [ ${#_PX_PORT[@]} -gt 0 ]; do stopProxy 0; done
+}
+
+#Forgets proxies whose connection was lost. Returns 0 when there were any.
+checkProxies(){
+	local i lost=1
+	for ((i = ${#_PX_PORT[@]} - 1; i >= 0; i--)); do
+		[ -S "${_WORK}/s${_PX_PORT[i]}" ] && continue
+		say err "SOCKS proxy to ${_PX_LABEL[i]} on port ${_PX_PORT[i]} was disconnected"
+		stopProxy ${i}
+		lost=0
+	done
+	return ${lost}
+}
+
+#openProxy IP PORT [SSH OPTIONS...] returns once the proxy accepts connections.
+#Errors land in ${_WORK}/ssh.
+openProxy(){
+	local ip=$1 port=$2
+	shift 2
+	sshTo "${ip}" -f -N -M -S "${_WORK}/s${port}" -D "127.0.0.1:${port}" -o ControlPersist=no -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 "$@" > /dev/null 2> "${_WORK}/ssh"
+}
+
+#Starts a SOCKS proxy through the highlighted instance, or stops the one it has
+toggleProxy(){
+	local i id label ip port rc text
+	if [ -z "${_CURID}" ]; then say info "No instance selected"; return; fi
+	i=${_VIS[_CUR]}
+	id=${_I_ID[i]}; label=${_I_LABEL[i]}; ip=${_I_IP4[i]}
+	checkProxies
+	for ((i = 0; i < ${#_PX_PORT[@]}; i++)); do
+		[ "${_PX_ID[i]}" = "${id}" ] || continue
+		port=${_PX_PORT[i]}
+		confirm "Stop SOCKS proxy?" "The proxy to ${label} is running on localhost:${port}." "${_WARN}" || return
+		stopProxy ${i}
+		say ok "SOCKS proxy to ${label} stopped"
+		return
+	done
+	if [ "${_I_STATUS[${_VIS[_CUR]}]}" != running ]; then
+		say err "${label} is not running. Press s to start it."
+		return
+	fi
+	if ! checkSSH; then
+		say err "SSH key not found (${_KEYNAME:-not set})"
+		return
+	fi
+	port=1080; text="Local port:"
+	while true; do
+		drawMain
+		ask "SOCKS proxy through ${label}" "${text}" "${port}" || { say info "Cancelled"; return; }
+		port=${_INPUT}
+		if ! [[ "${port}" =~ ^[1-9][0-9]{0,4}$ ]] || [ "${port}" -gt 65535 ]; then
+			text="Enter a number from 1 to 65535:"
+		elif (exec 3<> "/dev/tcp/127.0.0.1/${port}") 2> /dev/null; then
+			text="Port ${port} is already in use. Choose another one:"
+		else
+			break
+		fi
+	done
+	say info "Connecting to ${label}…"
+	drawMain
+	openProxy "${ip}" "${port}" -o BatchMode=yes < /dev/null; rc=$?
+	if [ ${rc} -ne 0 ] && grep -q "Permission denied" "${_WORK}/ssh"; then
+		#The key may need a passphrase, which ssh asks for in the normal screen
+		uiSuspend
+		printf '\nSOCKS proxy through %s (%s)\n' "${label}" "${ip}"
+		trap ':' INT
+		openProxy "${ip}" "${port}"; rc=$?
+		trap 'exit 130' INT
+		uiResume
+	fi
+	if [ ${rc} -ne 0 ]; then
+		text=$(tail -1 "${_WORK}/ssh" | tr -d '\r')
+		say err "SOCKS proxy to ${label}: ${text:-connection failed}"
+		return
+	fi
+	_PX_PORT+=("${port}"); _PX_ID+=("${id}"); _PX_LABEL+=("${label}")
+	say ok "SOCKS proxy to ${label} is running on localhost:${port}. Press k to stop it."
+}
+
 createInventory(){
 	local file i
 	ask "Create Ansible inventory" "File name (saved in tmp/):" "inventory" || return
@@ -1419,10 +1522,21 @@ selectDomain(){
 	done
 }
 
+#Saves this account's StackScripts in ${_WORK}/scripts, there are thousands of
+#public ones
+loadStackScripts(){
+	api GET "/linode/stackscripts?page_size=500" "" '{"mine": true}' && cp "${_WORK}/body" "${_WORK}/scripts"
+}
+
+#Fills _PI/_PT from ${_WORK}/scripts
+listStackScripts(){
+	loadItems '.data | sort_by(.label)[] | [.id, ((.label + (" " * 30))[0:([30, (.label | length) + 2] | max)] + "ID " + (.id | tostring))]' "${_WORK}/scripts"
+}
+
 #Offers the StackScripts in ${_WORK}/scripts and asks for the fields they need
 selectStackScript(){
 	local field label choices data="{}"
-	loadItems '.data | sort_by(.label)[] | [.id, ((.label + (" " * 30))[0:([30, (.label | length) + 2] | max)] + "ID " + (.id | tostring))]' "${_WORK}/scripts"
+	listStackScripts
 	_PI=("none" "${_PI[@]}"); _PT=("No StackScript" "${_PT[@]}")
 	pick "StackScript" "${_STACKSCRIPTID:-none}" || return 1
 	if [ "${_PICK}" = none ]; then
@@ -1471,12 +1585,10 @@ createInstance(){
 	_FIREWALL=""; _FIREWALL_NAME="No firewall"; _LABEL=""; _REPLICAS=1; _UPDATE_DNS=0
 	_DOMAIN=""; _DOMAINID=""
 	names=("Region" "Type" "Image" "Firewall")
-	#Only this account's StackScripts, there are thousands of public ones
 	clearStackScript "No StackScript"
-	if ! api GET "/linode/stackscripts?page_size=500" "" '{"mine": true}'; then
+	if ! loadStackScripts; then
 		note="StackScripts not loaded: ${_ERR}"
-	elif [ "$(jq '.data | length' "${_WORK}/body")" -gt 0 ]; then
-		cp "${_WORK}/body" "${_WORK}/scripts"
+	elif [ "$(jq '.data | length' "${_WORK}/scripts")" -gt 0 ]; then
 		names+=("StackScript")
 	fi
 	names+=("Name" "Count" "DNS records")
@@ -1549,10 +1661,181 @@ createInstance(){
 	fi
 }
 
+#pickStackScript TITLE [PRESELECTED_ID] loads this account's StackScripts and asks
+#for one. The chosen one lands in ${_WORK}/script.
+pickStackScript(){
+	loadStackScripts || { say err "StackScripts not loaded: ${_ERR}"; return 1; }
+	listStackScripts
+	if [ ${#_PI[@]} -eq 0 ]; then
+		say info "No StackScripts in ${_ENVIRONMENT}"
+		return 1
+	fi
+	drawMain
+	pick "$1" "$2" || return 1
+	jq --arg id "${_PICK}" '.data[] | select((.id | tostring) == $id)' "${_WORK}/scripts" > "${_WORK}/script"
+}
+
+#Shows StackScripts until the list is closed
+viewStackScripts(){
+	local id="" line n w
+	while pickStackScript "View StackScript" "${id}"; do
+		id=${_PICK}
+		jq -r '
+			"# Summary",
+			"ID           " + (.id | tostring),
+			"Description  " + (.description // "" | if . == "" then "-" else gsub("[[:cntrl:]]"; " ") end),
+			"Visibility   " + (if .is_public then "public" else "private" end),
+			"Images       " + (.images | join(", ")),
+			"Deployments  " + "\(.deployments_active) active, \(.deployments_total) total",
+			"Created      " + .created,
+			"Updated      " + .updated,
+			"", "# Fields",
+			(if (.user_defined_fields // []) == [] then "-" else .user_defined_fields[]
+				| .name + "  " + (.label // "") + (if .default == null then "" else " (default: \(.default))" end) end),
+			"", "# Script"' "${_WORK}/script" > "${_WORK}/view"
+		#Line numbers also keep comments from being shown as headings. Long lines
+		#continue on the next one.
+		w=$((_COLS - 4)); [ ${w} -gt 100 ] && w=100
+		w=$((w - 10)); n=0
+		jq -r '.script' "${_WORK}/script" | LC_ALL=C tr -d '\000-\010\013-\037\177' | expand -t 4 | while IFS= read -r line; do
+			n=$((n + 1))
+			printf '%4d  %s\n' ${n} "${line:0:${w}}"
+			while [ ${#line} -gt ${w} ]; do
+				line=${line:${w}}
+				printf '      %s\n' "${line:0:${w}}"
+			done
+		done >> "${_WORK}/view"
+		drawMain
+		pager "$(jq -r .label "${_WORK}/script")" "${_WORK}/view"
+		drawMain
+	done
+}
+
+#Offers the shell scripts in the script directory, or a path to type -> _INPUT
+selectScriptFile(){
+	local file
+	_PI=(); _PT=()
+	for file in *.sh; do
+		[ -f "${file}" ] && [ "${file}" != "${0##*/}" ] && { _PI+=("${file}"); _PT+=("${file}"); }
+	done
+	_PI+=("type"); _PT+=("Type a path…")
+	pick "Upload which script?" "" || return 1
+	_INPUT=${_PICK}
+	[ "${_PICK}" = type ] || return 0
+	_INPUT=""
+	while true; do
+		drawMain
+		ask "Script file" "Path, relative paths start in the script directory:" "${_INPUT}" || return 1
+		_INPUT=${_INPUT/#\~\//${HOME}/}
+		[ -f "${_INPUT}" ] && [ -r "${_INPUT}" ] && return 0
+		say err "Cannot read ${_INPUT:-an empty path}"
+	done
+}
+
+#Asks which images a new StackScript can be used with -> ${_WORK}/images (JSON)
+selectScriptImages(){
+	_PI=(all debian one)
+	_PT=("Any image" "Ubuntu and Debian images" "One image…")
+	pick "Which images can use it?" "" || return 1
+	case "${_PICK}" in
+		all) echo '["any/all"]' > "${_WORK}/images"; _INPUT="any"; return;;
+	esac
+	local choice=${_PICK}
+	api GET "/images?page_size=500" || { say err "${_ERR}"; return 1; }
+	#StackScripts only accept the images that Linode provides
+	if [ "${choice}" = debian ]; then
+		jq -c '[.data[] | select(.is_public and (.deprecated | not) and (.id | test("^linode/(ubuntu|debian)[0-9.]+$"))) | .id]' "${_WORK}/body" > "${_WORK}/images"
+		_INPUT="Ubuntu and Debian"
+	else
+		loadItems '.data | map(select(.is_public)) | sort_by(.id)[] | [.id, ((.id + (" " * 30))[0:([30, (.id | length) + 2] | max)] + .label)]'
+		drawMain
+		pick "Image" "${_DEFAULT_IMAGE}" || return 1
+		jq -nc --arg i "${_PICK}" '[$i]' > "${_WORK}/images"
+		_INPUT=${_PICK}
+	fi
+}
+
+#Uploads a local file as a new private StackScript, or as the new content of an
+#existing one with the same name
+uploadStackScript(){
+	local file label id="" images body
+	selectScriptFile || return
+	file=${_INPUT}
+	if [ ! -s "${file}" ]; then say err "${file} is empty"; return; fi
+	label=${file##*/}
+	drawMain
+	ask "StackScript name" "Name in Linode:" "${label%.sh}" || return
+	label=${_INPUT}
+	if [ -z "${label}" ]; then say err "A StackScript needs a name"; return; fi
+
+	loadStackScripts || { say err "StackScripts not loaded: ${_ERR}"; return; }
+	loadItems ".data | map(select(.label == $(jq -nc --arg l "${label}" '$l')))[]"' | [.id, "Replace the script in ID \(.id), updated \(.updated)"]' "${_WORK}/scripts"
+	if [ ${#_PI[@]} -gt 0 ]; then
+		_PI+=("new"); _PT+=("Add another StackScript with the same name")
+		drawMain
+		pick "${label} already exists" "" || return
+		[ "${_PICK}" = new ] || id=${_PICK}
+	fi
+	drawMain
+	if [ -n "${id}" ]; then
+		body="File      ${file}"$'\n'"Replaces  ${label} (ID ${id})"$'\n\n'"The current content is overwritten. Its other settings"$'\n'"and existing instances do not change."
+		confirm "Replace StackScript in ${_ENVIRONMENT}?" "${body}" "${_WARN}" || { say info "Cancelled"; return; }
+		jq -Rs '{script: .}' < "${file}" > "${_WORK}/request"
+		set -- PUT "/linode/stackscripts/${id}"
+	else
+		selectScriptImages || return
+		images=${_INPUT}
+		drawMain
+		body="File        ${file}"$'\n'"Name        ${label}"$'\n'"Images      ${images}"$'\n'"Visibility  private"
+		confirm "Upload to ${_ENVIRONMENT}?" "${body}" || { say info "Cancelled"; return; }
+		jq -Rs --arg l "${label}" --argjson i "$(cat "${_WORK}/images")" '{label: $l, images: $i, is_public: false, script: .}' < "${file}" > "${_WORK}/request"
+		set -- POST "/linode/stackscripts"
+	fi
+	if api "$1" "$2" "${_WORK}/request"; then
+		id=$(jq -r .id "${_WORK}/body")
+		say ok "StackScript ${label} uploaded (ID ${id})"
+	else
+		say err "Upload failed: ${_ERR}"
+	fi
+	rm -f "${_WORK}/request"
+}
+
+deleteStackScript(){
+	local id label
+	pickStackScript "Delete StackScript" || return
+	id=${_PICK}; label=$(jq -r '.label | gsub("[[:cntrl:]]"; " ")' "${_WORK}/script")
+	drawMain
+	confirm "Delete StackScript in ${_ENVIRONMENT}?" "${label}  ID ${id}"$'\n\n'"This permanently deletes it and cannot be undone."$'\n'"Existing instances are not affected." "${_BAD}" || { say info "Cancelled"; return; }
+	if api DELETE "/linode/stackscripts/${id}"; then
+		say ok "StackScript ${label} deleted"
+	else
+		say err "StackScript ${label} not deleted: ${_ERR}"
+	fi
+}
+
+#Submenu, stays open until esc
+stackScriptMenu(){
+	local last=view
+	while true; do
+		_PI=(view upload delete)
+		_PT=("View StackScripts" "Upload a StackScript" "Delete a StackScript")
+		pick "StackScripts" "${last}" || return
+		last=${_PICK}
+		_MSG=""; _MSGTEXT=""
+		drawMain
+		case "${last}" in
+			view) viewStackScripts;;
+			upload) uploadStackScript;;
+			delete) deleteStackScript;;
+		esac
+		drawMain
+	done
+}
+
 showHelp(){
 	cat > "${_WORK}/help" <<-'EOF'
 	# Navigate
-	↑ ↓  j k         Move
+	↑ ↓              Move
 	PgUp PgDn g G    Page up, page down, first, last
 	/                Filter by name, ID, address, status, region or type
 	esc              Clear the filter, then the selection
@@ -1567,6 +1850,8 @@ showHelp(){
 	# Act on the highlighted instance
 	enter            View details
 	o                Connect using SSH
+	k                Start a SOCKS proxy on a local port, or stop it. Proxies
+	                 keep running in the background until you quit
 
 	# Act on the whole environment, ignoring filter and selection
 	S                Start all
@@ -1576,6 +1861,7 @@ showHelp(){
 	# Other
 	c                Create instances
 	i                Create an Ansible inventory
+	t                View, upload and delete StackScripts
 	e                Switch environment
 	n                Add an environment to .env
 	E                Edit an environment in .env
@@ -1589,8 +1875,8 @@ showHelp(){
 }
 
 actionMenu(){
-	_PI=(c d ENTER o s S x X D i e n E r)
-	_PT=("Create instances" "Terminate instance(s)" "View instance" "Connect to instance" "Start instance(s)" "Start all instances" "Stop instance(s)" "Stop all instances" "Terminate all instances" "Create Ansible inventory" "Switch environment" "Add environment" "Edit environment" "Refresh")
+	_PI=(c d ENTER o k s S x X D i t e n E r)
+	_PT=("Create instances" "Terminate instance(s)" "View instance" "Connect to instance" "Start or stop SOCKS proxy" "Start instance(s)" "Start all instances" "Stop instance(s)" "Stop all instances" "Terminate all instances" "Create Ansible inventory" "StackScripts…" "Switch environment" "Add environment" "Edit environment" "Refresh")
 	pick "Actions" "" || return
 	drawMain
 	handleKey "${_PICK}"
@@ -1599,8 +1885,8 @@ actionMenu(){
 handleKey(){
 	local i all
 	case "$1" in
-		UP|k) [ "${_CUR}" -gt 0 ] && _CUR=$((_CUR - 1));;
-		DOWN|j) _CUR=$((_CUR + 1));; #drawMain keeps it in range
+		UP) [ "${_CUR}" -gt 0 ] && _CUR=$((_CUR - 1));;
+		DOWN) _CUR=$((_CUR + 1));; #drawMain keeps it in range
 		PGUP) _CUR=$((_CUR - _VIEW));;
 		PGDN) _CUR=$((_CUR + _VIEW));;
 		HOME|g) _CUR=0;;
@@ -1624,7 +1910,9 @@ handleKey(){
 		d) runBatch terminate sel;;
 		D) runBatch terminate all;;
 		o) connectSelected;;
+		k) toggleProxy;;
 		i) createInventory;;
+		t) stackScriptMenu;;
 		e) selectEnvironment;;
 		n) setupEnvironment && selectEnvironment "${_NEWENV}";;
 		E) editEnvironment;;
@@ -1641,6 +1929,7 @@ mainLoop(){
 			readKey
 			[ "${_KEY}" != TICK ] && break
 			if uiSize; then printf '\033[2J'; break; fi
+			checkProxies && break
 			#Follow instances that are booting, shutting down and so on
 			if [ "${_BUSY}" = 1 ] && [ $((SECONDS - _LOADED)) -ge 5 ]; then
 				_LOADED=${SECONDS}
@@ -1737,6 +2026,7 @@ setupStyle
 _F=""; _SEL=""; _FILTER=""; _CURID=""; _CUR=0; _TOP=0; _VIEW=1; _BUSY=0; _MSG=""; _MSGTEXT=""; _LOADED=""
 _TILDE="~" #Kept in a variable, bash versions disagree on ~ in replacements
 _I_ID=(); _VIS=()
+_PX_PORT=(); _PX_ID=(); _PX_LABEL=()
 uiStart
 drawMain
 #First run: there is nothing to choose from yet
